@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0+
-dtb-$(CONFIG_TARGET_CVITEK_CV84X6) += $(CHIP)_$(CVIBOARD).dtb
+dtb-$(CONFIG_TARGET_CVITEK_CV84X6) += $(CHIP)_$(CVIBOARD).dtb \
+	cv84x6_se13v1_8G.dtb \
+	cv84x6_sm13v1_8G.dtb
 
 dtb-$(CONFIG_TARGET_CVITEK_CV186X) += $(CHIP)_$(CVIBOARD).dtb \
 	cv186ah_se9b1_4G.dtb \

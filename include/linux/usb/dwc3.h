@@ -64,7 +64,7 @@ struct dwc3 {					/* offset: 0xC100 */
 
 	u32 g_sts;
 
-	u32 reserved2;
+	u32 g_uctl1;
 
 	u32 g_snpsid;
 	u32 g_gpio;
@@ -171,6 +171,8 @@ struct dwc3 {					/* offset: 0xC100 */
 #define DWC3_GCTL_SCALEDOWN_MASK		DWC3_GCTL_SCALEDOWN(3)
 #define DWC3_GCTL_DISSCRAMBLE			(1 << 3)
 #define DWC3_GCTL_DSBLCLKGTNG			(1 << 0)
+#define DWC3_GUCTL_HSTINAUTORETRY		(1 << 14)
+#define DWC3_GUCTL1_PARKMODE_DISABLE_SS		(1 << 17)
 
 /* Global HWPARAMS1 Register */
 #define DWC3_GHWPARAMS1_EN_PWROPT(n)		(((n) & (3 << 24)) >> 24)

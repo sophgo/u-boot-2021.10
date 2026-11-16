@@ -11,15 +11,23 @@
 #include <stdlib.h>
 #include <mmio.h>
 #include <linux/ctype.h>
+#include <net.h>
 
 /* DRAM buffer for eMMC boot1 read/write operations */
 #define EMMC_LOAD_ADDR		0x1004000000ULL
 #define OEM_TOTAL_SIZE		256
 
+enum oem_field_type {
+	OEM_TYPE_STRING,	/* ASCII string value */
+	OEM_TYPE_NUMBER,	/* integer value (flag / size) */
+	OEM_TYPE_MAC,		/* 6-byte Ethernet MAC address */
+};
+
 struct oem_field {
 	const char *name;	/* field name for command lookup */
 	uint32_t offset;	/* byte offset from OEM base */
 	uint32_t size;		/* field size in bytes */
+	enum oem_field_type type;	/* how the value is interpreted */
 	const char *desc;	/* human-readable description */
 };
 
@@ -28,22 +36,22 @@ struct oem_field {
  * Total 256 bytes, offsets 0x00 ~ 0xF0.
  */
 static const struct oem_field oem_fields[] = {
-	{ "SN0",           0x00, 32, "chip sn" },
-	{ "SN1",           0x20, 32, "reserve for product or customer" },
-	{ "MAC0",          0x40, 16, "mac0" },
-	{ "MAC1",          0x50, 16, "mac1" },
-	{ "PRODUCT_TYPE",  0x60, 16, "product type" },
-	{ "MODULE_TYPE",   0x70, 16, "module type" },
-	{ "INTERFACE_FLAG",0x80,  1, "factory interface test flag" },
-	{ "AGING_FLAG",    0x81,  1, "factory aging test flag" },
-	{ "CONSOLE_FLAG",  0x82,  1, "select uart flag for console" },
-	{ "PHY_LED_FLAG",  0x83,  1, "select eth phy led type" },
-	{ "VENDER",        0x90, 16, "vender" },
-	{ "DTS_TYPE",      0xa0, 32, "dts type" },
-	{ "HW_VERSION",    0xc0, 16, "hw version" },
-	{ "PRODUCT",       0xd0, 16, "product" },
-	{ "CHIP",          0xe0, 16, "chip (BM1688/CV186AH)" },
-	{ "DDR_SIZE",      0xf0,  1, "ddr total size (HEX GB)" },
+	{ "SN0",           0x00, 32, OEM_TYPE_STRING, "chip sn" },
+	{ "SN1",           0x20, 32, OEM_TYPE_STRING, "reserve for product or customer" },
+	{ "MAC0",          0x40, 16, OEM_TYPE_MAC, "mac0" },
+	{ "MAC1",          0x50, 16, OEM_TYPE_MAC, "mac1" },
+	{ "PRODUCT_TYPE",  0x60, 16, OEM_TYPE_STRING, "product type" },
+	{ "MODULE_TYPE",   0x70, 16, OEM_TYPE_STRING, "module type" },
+	{ "INTERFACE_FLAG",0x80,  1, OEM_TYPE_NUMBER, "factory interface test flag" },
+	{ "AGING_FLAG",    0x81,  1, OEM_TYPE_NUMBER, "factory aging test flag" },
+	{ "CONSOLE_FLAG",  0x82,  1, OEM_TYPE_NUMBER, "select uart flag for console" },
+	{ "PHY_LED_FLAG",  0x83,  1, OEM_TYPE_NUMBER, "select eth phy led type" },
+	{ "VENDER",        0x90, 16, OEM_TYPE_STRING, "vender" },
+	{ "DTS_TYPE",      0xa0, 32, OEM_TYPE_STRING, "dts type" },
+	{ "HW_VERSION",    0xc0, 16, OEM_TYPE_STRING, "hw version" },
+	{ "PRODUCT",       0xd0, 16, OEM_TYPE_STRING, "product" },
+	{ "CHIP",          0xe0, 16, OEM_TYPE_STRING, "chip (BM1688/CV186AH)" },
+	{ "DDR_SIZE",      0xf0,  1, OEM_TYPE_NUMBER, "ddr total size (HEX GB)" },
 };
 
 static int find_oem_field(const char *name)
@@ -96,30 +104,54 @@ static int oem_save_to_emmc(void)
 }
 
 /*
- * Convert hex string to bytes. Each pair of hex characters becomes one byte.
- * Returns number of bytes converted.
+ * Parse a value according to the field type and store it into buf.
+ *
+ * OEM_TYPE_STRING: the argument is taken verbatim as an ASCII string and
+ * copied into the field (padded with NULs). OEM_TYPE_MAC: the argument is
+ * parsed as a colon-separated Ethernet address (aa:bb:cc:dd:ee:ff).
+ * OEM_TYPE_NUMBER: the argument is parsed as an integer (decimal, or
+ * 0x-prefixed hex) and stored big-endian.
+ *
+ * Returns number of bytes stored, or -1 on error.
  */
-static int hex2bytes(const char *hex, unsigned char *buf, int buf_size)
+static int parse_field_value(const struct oem_field *field,
+			     const char *val, unsigned char *buf)
 {
-	int i, total = 0;
-	char tmp[3];
+	unsigned long num;
+	int i;
 
-	memset(buf, 0, buf_size);
+	memset(buf, 0, field->size);
 
-	for (i = 0; i < buf_size; i++) {
-		if (!hex[0] || !hex[1])
-			break;
-
-		tmp[0] = hex[0];
-		tmp[1] = hex[1];
-		tmp[2] = '\0';
-
-		buf[i] = simple_strtoul(tmp, NULL, 16);
-		hex += 2;
-		total += 1;
+	if (field->type == OEM_TYPE_STRING) {
+		int len = min_t(int, strlen(val), field->size);
+		memcpy(buf, val, len);
+		return len;
 	}
 
-	return total;
+	if (field->type == OEM_TYPE_MAC) {
+		unsigned char mac[6];
+
+		string_to_enetaddr(val, mac);
+		if (!is_valid_ethaddr(mac)) {
+			printf("Invalid MAC address: %s\n", val);
+			return -1;
+		}
+		memcpy(buf, mac, 6);
+		return 6;
+	}
+
+	/* OEM_TYPE_NUMBER */
+	num = simple_strtoul(val, NULL, 0);
+	if (num > ((1UL << (field->size * 8)) - 1)) {
+		printf("Value %lu too large for %d-byte field\n",
+		       num, field->size);
+		return -1;
+	}
+
+	for (i = 0; i < field->size; i++)
+		buf[field->size - 1 - i] = (num >> (8 * i)) & 0xff;
+
+	return field->size;
 }
 
 /*
@@ -155,11 +187,17 @@ static void print_field(const struct oem_field *field)
 	printf("%-16s ", field->name);
 
 	/*
-	 * For multi-byte fields that contain printable strings,
-	 * display as string. For single-byte fields, show as hex.
+	 * Number fields display as an integer; MAC fields as a colon-separated
+	 * address; string fields as a quoted string when printable, otherwise
+	 * as a hex dump.
 	 */
-	if (field->size == 1) {
-		printf("0x%02X", buf[0]);
+	if (field->type == OEM_TYPE_NUMBER) {
+		unsigned long num = 0;
+		for (i = 0; i < field->size; i++)
+			num = (num << 8) | buf[i];
+		printf("%lu (0x%lX)", num, num);
+	} else if (field->type == OEM_TYPE_MAC) {
+		printf("%pM", buf);
 	} else if (is_printable_string(buf, field->size)) {
 		printf("\"%-*s\"", field->size, buf);
 	} else {
@@ -227,7 +265,14 @@ static int do_oem_read_field(const char *name)
 	printf("Value (hex): ");
 	print_buffer(0, buf, 1, oem_fields[idx].size, 0);
 
-	if (is_printable_string(buf, oem_fields[idx].size)) {
+	if (oem_fields[idx].type == OEM_TYPE_NUMBER) {
+		unsigned long num = 0;
+		for (i = 0; i < oem_fields[idx].size; i++)
+			num = (num << 8) | buf[i];
+		printf("Value (num): %lu (0x%lX)\n", num, num);
+	} else if (oem_fields[idx].type == OEM_TYPE_MAC) {
+		printf("Value (mac): %pM\n", buf);
+	} else if (is_printable_string(buf, oem_fields[idx].size)) {
 		char tmp[65] = {0};
 		memcpy(tmp, buf, min_t(int, oem_fields[idx].size, 64));
 		printf("Value (str): \"%s\"\n", tmp);
@@ -252,16 +297,22 @@ static int do_oem_write(const char *name, const char *hex_val)
 		return CMD_RET_USAGE;
 	}
 
-	bytes_written = hex2bytes(hex_val, buf, oem_fields[idx].size);
+	bytes_written = parse_field_value(&oem_fields[idx], hex_val, buf);
 	if (bytes_written <= 0) {
-		printf("Invalid hex value: %s\n", hex_val);
+		printf("Invalid value: %s\n", hex_val);
 		return CMD_RET_USAGE;
 	}
 
 	printf("Writing %s: ", oem_fields[idx].name);
-	for (i = 0; i < bytes_written; i++)
-		printf("%02X", buf[i]);
-	printf("\n");
+	if (oem_fields[idx].type == OEM_TYPE_STRING) {
+		printf("\"%s\"\n", hex_val);
+	} else if (oem_fields[idx].type == OEM_TYPE_MAC) {
+		printf("%pM\n", buf);
+	} else {
+		for (i = 0; i < bytes_written; i++)
+			printf("%02X", buf[i]);
+		printf("\n");
+	}
 
 	/* Load current OEM data from eMMC boot1 */
 	oem_load_from_emmc();
@@ -300,8 +351,13 @@ static void format_field_value(const struct oem_field *field, char *out, int out
 	for (i = 0; i < field->size; i++)
 		buf[i] = oem_buf_read_byte(field->offset + i);
 
-	if (field->size == 1) {
-		snprintf(out, out_size, "0x%02X", buf[0]);
+	if (field->type == OEM_TYPE_NUMBER) {
+		unsigned long num = 0;
+		for (i = 0; i < field->size; i++)
+			num = (num << 8) | buf[i];
+		snprintf(out, out_size, "%lu (0x%lX)", num, num);
+	} else if (field->type == OEM_TYPE_MAC) {
+		snprintf(out, out_size, "%pM", buf);
 	} else if (is_printable_string(buf, field->size)) {
 		/* Truncate string display for table format */
 		memcpy(out, buf, min_t(int, field->size, out_size - 1));
@@ -395,12 +451,17 @@ static int do_oem_list_cmd(struct cmd_tbl *cmdtp, int flag, int argc,
 static char oem_help_text[] =
 	"oem read                       - display all OEM fields from eMMC boot1\n"
 	"oem read  <field>              - display a specific OEM field\n"
-	"oem write <field> <hex_value>  - write hex value to field (directly to eMMC boot1)\n"
+	"oem write <field> <value>      - write value to field (directly to eMMC boot1)\n"
 	"oem list                       - list all OEM fields and descriptions\n"
 	"\n"
 	"Fields: SN0 SN1 MAC0 MAC1 PRODUCT_TYPE MODULE_TYPE\n"
 	"        INTERFACE_FLAG AGING_FLAG CONSOLE_FLAG PHY_LED_FLAG\n"
-	"        VENDER DTS_TYPE HW_VERSION PRODUCT CHIP DDR_SIZE";
+	"        VENDER DTS_TYPE HW_VERSION PRODUCT CHIP DDR_SIZE\n"
+	"\n"
+	"Value is written as a string for string fields (e.g. DTS_TYPE),\n"
+	"as aa:bb:cc:dd:ee:ff for MAC fields (MAC0/MAC1), or as an\n"
+	"integer for number fields (decimal or 0x-prefixed hex,\n"
+	"e.g. INTERFACE_FLAG 1, DDR_SIZE 0x8).";
 
 U_BOOT_CMD_WITH_SUBCMDS(oem, "OEM information", oem_help_text,
 	U_BOOT_SUBCMD_MKENT(read,  2, 0, do_oem_read),

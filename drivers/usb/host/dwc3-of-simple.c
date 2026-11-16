@@ -182,6 +182,8 @@ static int cv84x6_usb_phy_init(fdt_addr_t reg_usb_top)
 static int sophgo_dwc3_phy_init(struct udevice *dev)
 {
 	fdt_addr_t reg_usb_top;
+	struct gpio_desc vbus;
+	int ret;
 
 	reg_usb_top = dev_read_addr_index(dev, 0);
 	if (reg_usb_top == FDT_ADDR_T_NONE)
@@ -189,7 +191,16 @@ static int sophgo_dwc3_phy_init(struct udevice *dev)
 
 	printf("CV84X6 USB: simple probe %s\n", dev->name);
 
-	return cv84x6_usb_phy_init(reg_usb_top);
+	ret = cv84x6_usb_phy_init(reg_usb_top);
+	if (ret)
+		return ret;
+
+	if (gpio_request_by_name(dev, "vbus-gpio", 0, &vbus, GPIOD_IS_OUT))
+		pr_debug("not configure usb vbus-gpio\n");
+	else
+		dm_gpio_set_value(&vbus, 1);
+
+	return 0;
 }
 
 #else /* CV186X (88a2) */

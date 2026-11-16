@@ -35,6 +35,7 @@ void dwc3_set_mode(struct dwc3 *dwc3_reg, u32 mode)
 			DWC3_GCTL_PRTCAPDIR(mode));
 }
 
+#if !IS_ENABLED(CONFIG_TARGET_CVITEK_CV84X6)
 static void dwc3_phy_reset(struct dwc3 *dwc3_reg)
 {
 	/* Assert USB3 PHY reset */
@@ -51,16 +52,19 @@ static void dwc3_phy_reset(struct dwc3 *dwc3_reg)
 	/* Clear USB2 PHY reset */
 	clrbits_le32(&dwc3_reg->g_usb2phycfg, DWC3_GUSB2PHYCFG_PHYSOFTRST);
 }
+#endif
 
 void dwc3_core_soft_reset(struct dwc3 *dwc3_reg)
 {
 	/* Before Resetting PHY, put Core in Reset */
 	setbits_le32(&dwc3_reg->g_ctl, DWC3_GCTL_CORESOFTRESET);
 
+#if !IS_ENABLED(CONFIG_TARGET_CVITEK_CV84X6)
 	/* reset USB3 phy - if required */
 	dwc3_phy_reset(dwc3_reg);
 
 	mdelay(100);
+#endif
 
 	/* After PHYs are stable we can take Core out of reset state */
 	clrbits_le32(&dwc3_reg->g_ctl, DWC3_GCTL_CORESOFTRESET);
@@ -214,6 +218,24 @@ static int xhci_dwc3_probe(struct udevice *dev)
 		dr_mode = USB_DR_MODE_HOST;
 
 	dwc3_set_mode(dwc3_reg, dr_mode);
+
+#if IS_ENABLED(CONFIG_TARGET_CVITEK_CV84X6)
+	if (dr_mode == USB_DR_MODE_HOST || dr_mode == USB_DR_MODE_OTG) {
+		u32 snpsid = readl(&dwc3_reg->g_snpsid);
+
+		reg = readl(&dwc3_reg->g_uctl);
+		reg |= DWC3_GUCTL_HSTINAUTORETRY;
+		writel(reg, &dwc3_reg->g_uctl);
+
+		if (dev_read_bool(dev, "snps,parkmode-disable-ss-quirk") &&
+		    ((snpsid & DWC3_GSNPSID_MASK) != 0x55330000 ||
+		     (snpsid & DWC3_REVISION_MASK) >= 0x250a)) {
+			reg = readl(&dwc3_reg->g_uctl1);
+			reg |= DWC3_GUCTL1_PARKMODE_DISABLE_SS;
+			writel(reg, &dwc3_reg->g_uctl1);
+		}
+	}
+#endif
 
 	return xhci_register(dev, hccr, hcor);
 }

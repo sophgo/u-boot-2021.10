@@ -509,6 +509,29 @@ void sm9v2_board_init(void)
 #endif
 }
 
+void se13_board_init(void)
+{
+	// SYS red (error): ON during boot + OTA "led error"
+	PINMUX_CONFIG(PWM1, GPIO84, G3);
+	mmio_write_32(0x27012004, mmio_read_32(0x27012004) | 0x100000);
+	mmio_write_32(0x27012000, mmio_read_32(0x27012000) | 0x100000);
+	// SYS green (status): OTA "led status"
+	PINMUX_CONFIG(FANTACH1, GPIO103, G3);
+	mmio_write_32(0x27013004, mmio_read_32(0x27013004) | (1 << 7));
+
+	// ALARM LED: mux to GPIO, output low
+	PINMUX_CONFIG(I2S0_SDI1, GPIO88, G4);
+	mmio_write_32(0x27012004, mmio_read_32(0x27012004) | (1 << 24));
+	mmio_write_32(0x27012000, mmio_read_32(0x27012000) & ~(1 << 24));
+
+	// Phoenix terminal GPIOs: 2x DI, 2x DO, 1x Relay
+	PINMUX_CONFIG(GPIO0, GPIO0, G3);	// DI1
+	PINMUX_CONFIG(GPIO1, GPIO1, G3);	// DO2
+	PINMUX_CONFIG(GPIO4, GPIO4, G3);	// DI2
+	PINMUX_CONFIG(GPIO5, GPIO5, G3);	// DO1
+	PINMUX_CONFIG(SPI0_SCK, GPIO92, G4);	// Relay
+}
+
 /*set pinmux by prd*/
 void set_product_pinmux(void)
 {
@@ -526,6 +549,8 @@ void set_product_pinmux(void)
 		sm9v1_board_init();
 	else if (strstr(dtstype, "sm9v2"))
 		sm9v2_board_init();
+	else if (strstr(dtstype, "se13"))
+		se13_board_init();
 }
 
 int board_init(void)
@@ -545,6 +570,7 @@ int board_init(void)
 	PINMUX_CONFIG(USB3_VBUS_EN0, GPIO69, G3);
 	PINMUX_CONFIG(USB3_VBUS_EN1, GPIO70, G3);
 
+	set_product_pinmux();
 	cvi_board_init();
 	bm_storage_boot_loader_version_uboot();
 	return 0;

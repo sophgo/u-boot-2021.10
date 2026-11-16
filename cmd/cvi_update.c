@@ -568,7 +568,7 @@ static int do_cvi_update(struct cmd_tbl *cmdtp, int flag, int argc,
 				ret = _uart_update();
 		} else {
 			#if defined(CONFIG_ROOTFS_UBUNTU) || defined(CONFIG_ROOTFS_DEBIAN)
-			char *devtype, *devnum, *distro_bootpart;
+			char *devtype, *devnum, *distro_bootpart, *ota_path;
 
 			run_command("usb start", 0);
 
@@ -577,33 +577,38 @@ static int do_cvi_update(struct cmd_tbl *cmdtp, int flag, int argc,
 				devtype = strdup(env_get("devtype"));
 				devnum = strdup(env_get("devnum"));
 				distro_bootpart = strdup(env_get("distro_bootpart"));
+				ota_path = env_get("ota_path") ? strdup(env_get("ota_path")) : NULL;
 
 				env_set("devtype", "usb");
 				env_set("devnum", "0");
+				env_set("ota_path", "");
+
 				env_set("distro_bootpart", "1");
-				if (ret)
-					goto usb_end;
-
-				ret = run_command
-					("load ${devtype} ${devnum}:${distro_bootpart} ${ramdisk_addr_r} /$ota_path/fip.bin",
-					0);
-				if (ret != 0)
-					goto usb_end;
-
-				printf("Start udisk downloading...");
-				ret = run_command("load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} /$ota_path/boot.scr;source ${scriptaddr}", 0);
+				ret = run_command("load ${devtype} ${devnum}:${distro_bootpart} ${ramdisk_addr_r} /$ota_path/fip.bin", 0);
 				if (ret != 0) {
-					printf("load from no partition udisk\n");
-					ret = run_command("load ${devtype} ${devnum} ${scriptaddr} /$ota_path/boot.scr;source ${scriptaddr}", 0);
+					env_set("distro_bootpart", "0");
+					ret = run_command("load ${devtype} ${devnum}:${distro_bootpart} ${ramdisk_addr_r} /$ota_path/fip.bin", 0);
 				}
-usb_end:
+
+				if (ret == 0) {
+					printf("Found upgrade package on udisk root, start upgrading...\n");
+					ret = run_command("load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} /$ota_path/boot.scr", 0);
+					if (ret == 0)
+						ret = run_command("source ${scriptaddr}", 0);
+				} else {
+					printf("No upgrade package on udisk, skip\n");
+				}
+
 				env_set("devtype", devtype);
 				env_set("devnum", devnum);
 				env_set("distro_bootpart", distro_bootpart);
+				env_set("ota_path", ota_path);
 
 				free(devtype);
 				free(devnum);
 				free(distro_bootpart);
+				if (ota_path)
+					free(ota_path);
 			}
 		#if defined(CONFIG_AB_PARTITION)
 			// ab boot seclect
