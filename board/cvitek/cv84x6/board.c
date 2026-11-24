@@ -530,6 +530,18 @@ void se13_board_init(void)
 	PINMUX_CONFIG(GPIO4, GPIO4, G3);	// DI2
 	PINMUX_CONFIG(GPIO5, GPIO5, G3);	// DO1
 	PINMUX_CONFIG(SPI0_SCK, GPIO92, G4);	// Relay
+
+	// WiFi: pull GPIO71 first, then toggle PCIE0 reset via GPIO16
+	PINMUX_CONFIG(UART0_RTS, GPIO71, G2);
+	mmio_write_32(0x27012004, mmio_read_32(0x27012004) | (1 << 7));
+	mmio_write_32(0x27012000, mmio_read_32(0x27012000) | (1 << 7)); // GPIO71 high first
+	PINMUX_CONFIG(PCIE0_RESET_X, GPIO16, G1);
+	mmio_write_32(0x27010004, mmio_read_32(0x27010004) | (1 << 16));
+	mmio_write_32(0x27010000, mmio_read_32(0x27010000) & ~(1 << 16)); // assert low
+	mdelay(50);
+	mmio_write_32(0x27010000, mmio_read_32(0x27010000) | (1 << 16)); // de-assert high
+	mdelay(50);
+	mmio_setbits_32(0x20000080, 1 << 5); // retrain link
 }
 
 /*set pinmux by prd*/
