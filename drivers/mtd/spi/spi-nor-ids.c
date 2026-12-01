@@ -153,6 +153,10 @@ const struct flash_info spi_nor_ids[] = {
 		SPI_NOR_QUAD_READ | SECT_4K) },
 	{ INFO("GD25LB256E", 0xc86719, 0x0, 64 * 1024, 512,
 		SPI_NOR_QUAD_READ | SECT_4K) },
+	{ INFO("ZB25LQ128C", 0x5E7018, 0x0, 64 * 1024, 256,
+		SPI_NOR_QUAD_READ | SECT_4K) },
+	{ INFO("ZB25LQ128", 0x5E5018, 0x0, 64 * 1024, 256,
+		SPI_NOR_QUAD_READ | SECT_4K) },
 	{ },
 };
 
