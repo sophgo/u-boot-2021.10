@@ -173,9 +173,16 @@
 
 #define CONFIG_ENV_OVERWRITE
 
+/* Prefer Kconfig (board defconfig). Keep legacy defines only as fallback. */
+#ifndef CONFIG_MMC_UHS_SUPPORT
 #define CONFIG_MMC_UHS_SUPPORT
+#endif
+#ifndef CONFIG_MMC_HS200_SUPPORT
 #define CONFIG_MMC_HS200_SUPPORT
+#endif
+#ifndef CONFIG_MMC_SUPPORTS_TUNING
 #define CONFIG_MMC_SUPPORTS_TUNING
+#endif
 /* #define CONFIG_USB_DWC2 */
 /* #define CONFIG_USB_DWC2_REG_ADDR	0x04340000 */
 /* Enable below CONFIG for fastboot */
@@ -305,6 +312,7 @@
 		"baudrate=115200\0" \
 		"uImage_addr=" __stringify(UIMAG_ADDR) "\0" \
 		"update_addr=" __stringify(UPDATE_ADDR) "\0" \
+		"fdt_high=" __stringify(CVIMMAP_ION_ADDR) "\0" \
 		"mtdparts=" PARTS "\0" \
 		"mtdids=" MTDIDS_DEFAULT "\0" \
 		"root=" ROOTARGS "\0" \

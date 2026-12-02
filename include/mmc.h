@@ -968,6 +968,15 @@ int mmc_get_env_dev(void);
  */
 struct blk_desc *mmc_get_blk_desc(struct mmc *mmc);
 
+#if defined(CONFIG_SPL_BUILD) && defined(CONFIG_MMC_SKIP_TUNING)
+/**
+ * cvi_mmc_try_hs200_resume() - Resume eMMC from FSBL HS200 without full init
+ *
+ * Return: 0 on success, negative errno to fall back to mmc_init()
+ */
+int cvi_mmc_try_hs200_resume(struct mmc *mmc);
+#endif
+
 /**
  * mmc_send_ext_csd() - read the extended CSD register
  *

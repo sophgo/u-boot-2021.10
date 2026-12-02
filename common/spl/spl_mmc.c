@@ -387,13 +387,22 @@ int spl_mmc_load(struct spl_image_info *spl_image,
 		if (err)
 			return err;
 
-		err = mmc_init(mmc);
-		if (err) {
-			mmc = NULL;
-#ifdef CONFIG_SPL_LIBCOMMON_SUPPORT
-			printf("spl: mmc init failed with error: %d\n", err);
+#if defined(CONFIG_MMC_SKIP_TUNING)
+		/*
+		 * Prefer reusing FSBL HS200 handoff to skip ~70ms full
+		 * card re-enumeration (CMD0/OCR/CID/CSD/EXT_CSD/tuning).
+		 */
+		if (cvi_mmc_try_hs200_resume(mmc))
 #endif
-			return err;
+		{
+			err = mmc_init(mmc);
+			if (err) {
+				mmc = NULL;
+#ifdef CONFIG_SPL_LIBCOMMON_SUPPORT
+				printf("spl: mmc init failed with error: %d\n", err);
+#endif
+				return err;
+			}
 		}
 	}
 

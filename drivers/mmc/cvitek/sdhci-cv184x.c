@@ -6,6 +6,7 @@
  */
 
 #include <common.h>
+#include <div64.h>
 #include <dm.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -34,6 +35,9 @@ struct cvi_sdhci_host {
 	uint32_t mmc_fmax_freq;
 	uint32_t mmc_fmin_freq;
 	struct reset_ctl reset_ctl;
+#ifdef CONFIG_MMC_SKIP_TUNING
+	uint8_t final_tap;
+#endif
 };
 
 struct cvi_sdhci_driver_data {
@@ -205,7 +209,7 @@ static int cvi_sdhci_bind(struct udevice *dev)
 	return sdhci_bind(dev, &plat->mmc, &plat->cfg);
 }
 
-#ifdef CONFIG_MMC_SUPPORTS_TUNING
+#if defined(CONFIG_MMC_SUPPORTS_TUNING) || defined(CONFIG_MMC_SKIP_TUNING)
 static void cvi_mmc_set_tap(struct sdhci_host *host, u16 tap)
 {
 	pr_debug("%s %d\n", __func__, tap);
@@ -219,7 +223,95 @@ static void cvi_mmc_set_tap(struct sdhci_host *host, u16 tap)
 	// Set sd_clk_en(0x2c[2]) to 1
 	sdhci_writew(host, sdhci_readw(host, SDHCI_CLOCK_CONTROL) | BIT(2), SDHCI_CLOCK_CONTROL);
 }
+#endif
 
+#if defined(CONFIG_SPL_BUILD) && defined(CONFIG_MMC_SKIP_TUNING)
+/*
+ * Reuse FSBL HS200 handoff: keep host PHY/clock, skip full card re-enumeration.
+ * FSBL uses RCA=6 and 4-bit HS200 @ 200MHz.
+ *
+ * NOTE: CVI_EMMC_FSBL_RCA must match fsbl EMMC_FIX_RCA (include/drivers/emmc/emmc.h).
+ * The resumed mmc device is only meant for SPL raw reads of the boot image:
+ * EXT_CSD is not read, so capacity is a placeholder and partition switch /
+ * write paths must not rely on it.
+ */
+#define CVI_EMMC_FSBL_RCA	6
+
+int cvi_mmc_try_hs200_resume(struct mmc *mmc)
+{
+	struct sdhci_host *host;
+	struct cvi_sdhci_host *cvi_host;
+	struct mmc_cmd cmd;
+	struct blk_desc *bdesc;
+	int err;
+
+	if (!mmc || !mmc->priv)
+		return -ENODEV;
+
+	host = mmc->priv;
+	if (host->index != MMC_TYPE_MMC)
+		return -ENODEV;
+
+	cvi_host = container_of(host, struct cvi_sdhci_host, host);
+	/* FSBL programs HS200 with the SDR104 UHS encoding; anything else means fallback */
+	if ((sdhci_readw(host, SDHCI_HOST_CONTROL2) & SDHCI_CTRL_UHS_MASK) !=
+	    SDHCI_CTRL_UHS_SDR104)
+		return -ENODEV;
+
+	mmc->version = MMC_VERSION_4;
+	mmc->rca = CVI_EMMC_FSBL_RCA;
+	mmc->high_capacity = 1;
+	mmc->read_bl_len = MMC_MAX_BLOCK_LEN;
+#if CONFIG_IS_ENABLED(MMC_WRITE)
+	mmc->write_bl_len = MMC_MAX_BLOCK_LEN;
+#endif
+	/* Large enough for LBA math; exact size not needed for raw boot load */
+	mmc->capacity = 0x100000000ULL;
+	mmc->capacity_user = mmc->capacity;
+	mmc->card_caps = MMC_MODE_4BIT | MMC_MODE_HS_52MHz | MMC_MODE_HS200;
+	mmc->host_caps |= mmc->card_caps;
+	mmc->selected_mode = MMC_HS_200;
+	mmc->best_mode = MMC_HS_200;
+	mmc->ddr_mode = 0;
+	mmc->tran_speed = 200000000;
+	mmc->bus_width = 4;
+	/* Keep FSBL host clock registers; only refresh software view */
+	mmc->clock = 200000000;
+	mmc->clk_disable = false;
+
+	cvi_mmc_set_tap(host, cvi_host->final_tap);
+
+	cmd.cmdidx = MMC_CMD_SEND_STATUS;
+	cmd.resp_type = MMC_RSP_R1;
+	cmd.cmdarg = mmc->rca << 16;
+	err = mmc_send_cmd(mmc, &cmd, NULL);
+	if (err) {
+		printf("mmc%d : hs200 resume CMD13 failed (%d)\n",
+		       host->index, err);
+		return err;
+	}
+
+	bdesc = mmc_get_blk_desc(mmc);
+	if (!bdesc)
+		return -ENODEV;
+	bdesc->lun = 0;
+	bdesc->hwpart = 0;
+	bdesc->type = 0;
+	bdesc->blksz = mmc->read_bl_len;
+	bdesc->log2blksz = LOG2(bdesc->blksz);
+	bdesc->lba = lldiv(mmc->capacity, mmc->read_bl_len);
+	bdesc->vendor[0] = 0;
+	bdesc->product[0] = 0;
+	bdesc->revision[0] = 0;
+
+	mmc->has_init = 1;
+	printf("mmc%d : hs200 resume, tap:%d\n",
+	       host->index, cvi_host->final_tap);
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_MMC_SUPPORTS_TUNING
 static inline uint32_t CHECK_MASK_BIT(void *_mask, uint32_t bit)
 {
 	uint32_t w = bit / 8;
@@ -286,6 +378,32 @@ int cvi_general_execute_tuning(struct mmc *mmc, u8 opcode)
 	norm_stat_en_b = sdhci_readw(host, SDHCI_INT_ENABLE);
 	err_stat_en_b = sdhci_readw(host, SDHCI_ERR_INT_STATUS_EN);
 	norm_signal_en_b = sdhci_readl(host, SDHCI_SIGNAL_ENABLE);
+
+#ifdef CONFIG_MMC_SKIP_TUNING
+	if (host->index == MMC_TYPE_MMC && cvi_host->final_tap) {
+		pr_debug("===skip tuning tap: %d.\n", cvi_host->final_tap);
+		cvi_mmc_set_tap(host, cvi_host->final_tap);
+		/* One CMD21 to verify the reused tap; full tuning if it fails */
+		ret = mmc_send_tuning(host->mmc, opcode, NULL);
+		if (ret) {
+			reset_after_tuning_pass(host);
+			printf("mmc%d : reused tap %d failed (%d), retune\n",
+			       host->index, cvi_host->final_tap, ret);
+			cvi_host->final_tap = 0;
+		} else {
+			printf("mmc%d : finished tuning, code:%d (skip)\n",
+			       host->index, cvi_host->final_tap);
+			ctl2 = sdhci_readw(host, SDHCI_HOST_CONTROL2);
+			ctl2 &= ~SDHCI_CTRL_EXEC_TUNING;
+			sdhci_writew(host, ctl2, SDHCI_HOST_CONTROL2);
+
+			sdhci_writew(host, norm_stat_en_b, SDHCI_INT_ENABLE);
+			sdhci_writel(host, norm_signal_en_b, SDHCI_SIGNAL_ENABLE);
+			sdhci_writew(host, err_stat_en_b, SDHCI_ERR_INT_STATUS_EN);
+			return 0;
+		}
+	}
+#endif
 
 	reg = sdhci_readw(host, SDHCI_ERR_INT_STATUS);
 	pr_debug("mmc%d : SDHCI_ERR_INT_STATUS 0x%x\n", host->index, reg);
@@ -402,7 +520,10 @@ retry_tuning:
 	pr_debug("mmc%d : RX_LeadLag[Idx, Width]:[%d,%u] rate = %d\n", host->index, max_lead_lag_idx, max_lead_lag_size, rate);
 
 	cvi_mmc_set_tap(host, final_tap);
-	//cvi_host->final_tap = final_tap;
+#ifdef CONFIG_MMC_SKIP_TUNING
+	if (host->index == MMC_TYPE_MMC && final_tap > 0)
+		cvi_host->final_tap = final_tap;
+#endif
 	ret = mmc_send_tuning(host->mmc, opcode, NULL);
 	printf("mmc%d : finished tuning, code:%d\n", host->index, final_tap);
 
@@ -421,6 +542,12 @@ retry_tuning:
 static void cvi_general_reset(struct sdhci_host *host, u8 mask)
 {
 	u16 ctrl_2;
+#ifdef CONFIG_MMC_SKIP_TUNING
+	struct cvi_sdhci_host *cvi_host = container_of(host, struct cvi_sdhci_host, host);
+	u8 tap = (host->index == MMC_TYPE_MMC) ? cvi_host->final_tap : 0;
+#else
+	u8 tap = 0;
+#endif
 
 	if (host->index == MMC_TYPE_MMC) {
 		//reg_0x200[0] = 1 for mmc
@@ -449,7 +576,7 @@ static void cvi_general_reset(struct sdhci_host *host, u8 mask)
 			     sdhci_readl(host, CVI_SDHCI_PHY_CONFIG) & ~(BIT(0)),
 			     CVI_SDHCI_PHY_CONFIG);
 		//reg_0x240[22:16] = tap reg_0x240[9:8] = 1 reg_0x240[6:0] = 0
-		sdhci_writel(host, (BIT(8) | ((0 & 0x7F) << 16)), CVI_SDHCI_PHY_TX_RX_DLY);
+		sdhci_writel(host, (BIT(8) | ((tap & 0x7F) << 16)), CVI_SDHCI_PHY_TX_RX_DLY);
 	} else {
 		//Reset as DS/HS setting.
 		//reg_0x200[1] = 1
@@ -511,23 +638,43 @@ static int cvi_sdhci_probe(struct udevice *dev)
 	struct cvi_sdhci_host *cvi_host = dev_get_priv(dev);
 	struct sdhci_host *host = &cvi_host->host;
 	int ret;
+#if defined(CONFIG_SPL_BUILD) && defined(CONFIG_MMC_SKIP_TUNING)
+	bool preserve_hs200 = false;
+#endif
 
 	pr_debug("%s-%d: mmc%d probe\n", __func__, __LINE__, host->index);
+#ifdef CONFIG_MMC_SKIP_TUNING
+	/* Capture tap left by FSBL/previous stage before controller reset. */
+	if (drv_data->index == MMC_TYPE_MMC) {
+		cvi_host->final_tap =
+			(sdhci_readl(host, CVI_SDHCI_PHY_TX_RX_DLY) >> 16) & 0x7F;
+		pr_debug("mmc probe tuning tap: %d.\n", cvi_host->final_tap);
+#if defined(CONFIG_SPL_BUILD)
+		preserve_hs200 = (sdhci_readw(host, SDHCI_HOST_CONTROL2) &
+				  SDHCI_CTRL_UHS_MASK) == SDHCI_CTRL_UHS_SDR104;
+#endif
+	}
+#endif
 	ret = reset_get_by_name(dev, "sdhci", &cvi_host->reset_ctl);
 	if (ret) {
 		pr_debug("warning: reset_get_by_name failed\n");
 	} else {
-		// Try to solve 1.8 to 3.3v converter HW issue
-		ret = reset_assert(&cvi_host->reset_ctl);
-		if (ret) {
-			printf("%s failed assert reset\n", __func__);
-			return ret;
-		}
+#if defined(CONFIG_SPL_BUILD) && defined(CONFIG_MMC_SKIP_TUNING)
+		if (!preserve_hs200)
+#endif
+		{
+			/* Try to solve 1.8 to 3.3v converter HW issue */
+			ret = reset_assert(&cvi_host->reset_ctl);
+			if (ret) {
+				printf("%s failed assert reset\n", __func__);
+				return ret;
+			}
 
-		ret = reset_deassert(&cvi_host->reset_ctl);
-		if (ret) {
-			printf("%s failed deassert reset\n", __func__);
-			return ret;
+			ret = reset_deassert(&cvi_host->reset_ctl);
+			if (ret) {
+				printf("%s failed deassert reset\n", __func__);
+				return ret;
+			}
 		}
 	}
 
@@ -574,7 +721,18 @@ static int cvi_sdhci_probe(struct udevice *dev)
 		return -ENXIO;
 	}
 
-	ret = sdhci_probe(dev);
+#if defined(CONFIG_SPL_BUILD) && defined(CONFIG_MMC_SKIP_TUNING)
+	if (preserve_hs200) {
+		/* Keep FSBL HS200 host state; only enable IRQs */
+		sdhci_writel(host, SDHCI_INT_DATA_MASK | SDHCI_INT_CMD_MASK,
+			     SDHCI_INT_ENABLE);
+		sdhci_writel(host, 0x0, SDHCI_SIGNAL_ENABLE);
+		ret = 0;
+	} else
+#endif
+	{
+		ret = sdhci_probe(dev);
+	}
 
 	if (host->max_clk == MMC_MAX_CLOCK) {
 		pr_debug("set IP clock to 400Mhz\n");
@@ -593,6 +751,9 @@ static int cvi_sdhci_probe(struct udevice *dev)
 				SDHCI_HOST_CONTROL2);
 	}
 
+#if defined(CONFIG_SPL_BUILD) && defined(CONFIG_MMC_SKIP_TUNING)
+	if (!preserve_hs200)
+#endif
 	if (cvi_host->reset_tx_rx_phy) {
 		/* Default value */
 		sdhci_writel(host,

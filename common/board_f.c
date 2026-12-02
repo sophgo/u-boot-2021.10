@@ -392,6 +392,14 @@ static int reserve_ion(void)
 		ion_sz = gd->relocaddr - min_reloc;
 		printf("WARNING: Clamping ION reserve from %lu MiB to %lu MiB\n",
 		       (ulong)CONFIG_SYS_RESVIONSZ >> 20, ion_sz >> 20);
+		// Clamping into RTOS_ION region is fatal: C906L writes
+		// RTOS_ION in parallel during board_init_f, corrupting
+		// u-boot reserve chain.
+		if (ion_sz < CVIMMAP_RTOS_ION_SIZE) {
+			printf("ERROR: ION reserve %lu MiB < RTOS_ION %lu MiB.",
+			       ion_sz >> 20, (ulong)CVIMMAP_RTOS_ION_SIZE >> 20);
+			printf("RTOS_ION region exposed\n");
+		}
 	} else if (gd->relocaddr <= min_reloc) {
 		ion_sz = 0;
 		printf("WARNING: Skipping ION reserve, not enough space\n");

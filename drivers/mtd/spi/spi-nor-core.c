@@ -3642,6 +3642,137 @@ static struct spi_nor_fixups mt35xu512aba_fixups = {
 };
 #endif /* CONFIG_SPI_FLASH_MT35XU */
 
+#ifdef CONFIG_ENABLE_SPINOR_DTR
+/* Private flag in nor->flags: set when the probed die is XM25QH128D (SFDP
+ * declares DTR). Used to switch the "SF: Detected" name to "XM25QH128D"
+ * without touching the const flash_info table. SNOR_F_* only occupy
+ * BIT(0..7); this driver-local flag lives above that range.
+ */
+#define XM25QH128_F_DTR		BIT(28)
+
+/* XM25QH128 C/D distinction: read SFDP BFPT DWORD1 bit19 (DTR clocking)
+ * to determine if the flash supports DTR (D) or not (C).
+ *
+ * Read SFDP with a bare spi_mem_op (0x5a + 3-byte address + 8 dummy), the
+ * exact JESD216 RDSFDP sequence. This is self-contained: it does not depend
+ * on CONFIG_SPI_FLASH_SFDP_SUPPORT (spi_nor_read_sfdp() is compiled out when
+ * that is off), and it does not abuse nor->read(), whose segmented-return
+ * behaviour on this DW controller made the hand-rolled loop read garbage and
+ * fail the "SFDP" signature check, silently judging D as C.
+ */
+static int xm25qh128_read_sfdp(struct spi_nor *nor, u32 addr,
+			       size_t len, u8 *buf)
+{
+	/* RDSFDP = opcode 0x5A + 3-byte address + 8 dummy cycles + read data.
+	 *
+	 * History on this DW controller / board:
+	 *  - spi_mem_exec_op with buf=NULL never stored data (all-zero).
+	 *  - spi_mem_op via spi_nor_read_write_reg (EPROMREAD path) DID read the
+	 *    real data but shifted right by one byte: the EPROMREAD WAIT_CYCLES
+	 *    window pushes one hi-Z frame (0xFF) into the RX FIFO before the real
+	 *    data (observed: ff 53 46 44, expected 53 46 44 50). WAIT_CYCLES value
+	 *    can't remove that leading garbage frame.
+	 *  - Two raw spi_xfer transfers read all-0xFF: CS here is driven by the
+	 *    DW SER register (no cs-gpios), and phase 2's SSIENR=0 releases CS
+	 *    mid-command, aborting RDSFDP.
+	 *
+	 * So keep the EPROMREAD path (it reaches the flash), and compensate for
+	 * the fixed 1-byte shift: read len+1 bytes and drop the leading frame.
+	 * A debug print shows the raw head so the shift can be re-checked on-board.
+	 */
+	u8 tmp[8 + 1];
+	struct spi_mem_op op =
+		SPI_MEM_OP(SPI_MEM_OP_CMD(SPINOR_OP_RDSFDP, 1),
+			   SPI_MEM_OP_ADDR(3, addr, 1),
+			   SPI_MEM_OP_DUMMY(1, 1),
+			   SPI_MEM_OP_DATA_IN(len + 1, NULL, 1));
+	int ret;
+
+	if (len + 1 > sizeof(tmp))
+		return -EINVAL;
+
+	ret = spi_nor_read_write_reg(nor, &op, tmp);
+	if (ret)
+		return ret;
+
+	/* Drop the leading garbage frame to align the real data. */
+	memcpy(buf, tmp + 1, len);
+	return 0;
+}
+
+static int xm25qh128_sfdp_has_dtr(struct spi_nor *nor)
+{
+	u8 hdr[8], ph[8], dw1[4];
+	u32 ptp, dword1;
+	int i, nph, dtr = 0;
+
+	/* Read SFDP header */
+	if (xm25qh128_read_sfdp(nor, 0, sizeof(hdr), hdr))
+		goto out;
+
+	/* Verify SFDP signature */
+	if (hdr[0] != 0x53 || hdr[1] != 0x46 ||
+	    hdr[2] != 0x44 || hdr[3] != 0x50)
+		goto out;
+
+	nph = hdr[6];  /* number of parameter headers, 0-based */
+
+	/* Search for JEDEC BFPT (parameter header ID LSB = 0x00) */
+	for (i = 0; i <= nph; i++) {
+		if (xm25qh128_read_sfdp(nor, 8 + i * 8, sizeof(ph), ph))
+			goto out;
+
+		if (ph[0] != 0x00)
+			continue;
+
+		/* PTP 3-byte little-endian */
+		ptp = ph[4] | ((u32)ph[5] << 8) | ((u32)ph[6] << 16);
+
+		if (xm25qh128_read_sfdp(nor, ptp, sizeof(dw1), dw1))
+			goto out;
+
+		dword1 = dw1[0] | ((u32)dw1[1] << 8) |
+			 ((u32)dw1[2] << 16) | ((u32)dw1[3] << 24);
+		/* BFPT DWORD1 bit19 = DTR clocking */
+		dtr = (dword1 & BFPT_DWORD1_DTR) ? 1 : 0;
+		return dtr;
+	}
+
+out:
+	return 0;
+}
+
+static void xm25qh128_post_sfdp_fixup(struct spi_nor *nor,
+				      struct spi_nor_flash_parameter *params)
+{
+	/* Identify C/D on EVERY probe (NOR boot and SD-download boot alike) so
+	 * the "SF: Detected" line always reports the true die. The result is
+	 * cached in nor->flags (XM25QH128_F_DTR) for the name assignment in
+	 * spi_nor_scan(). DTR *enablement* is still gated by the boot source:
+	 * only open DTR reads when actually booting from this SPI NOR.
+	 */
+	if (xm25qh128_sfdp_has_dtr(nor)) {
+		nor->flags |= XM25QH128_F_DTR;
+#ifndef CONFIG_SPL_BUILD
+		printf("SF: XM25QH128D detected via SFDP BFPT DWORD1 bit19 (DTR)\n");
+#endif
+		if (check_boot_from_spinor()) {
+			params->hwcaps.mask |= SNOR_HWCAPS_READ_1_4_4_DTR;
+			spi_nor_set_read_settings(
+				&params->reads[SNOR_CMD_READ_1_4_4_DTR],
+				0, 8, SPINOR_OP_READ_1_4_4_DTR,
+				SNOR_PROTO_1_4_4_DTR);
+		}
+	}
+}
+#endif /* CONFIG_ENABLE_SPINOR_DTR */
+
+static struct spi_nor_fixups xm25qh128_fixups = {
+#ifdef CONFIG_ENABLE_SPINOR_DTR
+	.post_sfdp = xm25qh128_post_sfdp_fixup,
+#endif
+};
+
 /** spi_nor_octal_dtr_enable() - enable Octal DTR I/O if needed
  * @nor:                 pointer to a 'struct spi_nor'
  *
@@ -3808,6 +3939,10 @@ void spi_nor_set_fixups(struct spi_nor *nor)
 	if (!strcmp(nor->info->name, "mt35xu512aba"))
 		nor->fixups = &mt35xu512aba_fixups;
 #endif
+
+	if (JEDEC_MFR(nor->info) == SNOR_MFR_XMC &&
+	    nor->info->id[1] == 0x40 && nor->info->id[2] == 0x18)
+		nor->fixups = &xm25qh128_fixups;
 }
 
 #ifdef CONFIG_ENABLE_SPINOR_TUNING
@@ -4167,6 +4302,14 @@ int spi_nor_scan(struct spi_nor *nor)
 	nor->rdsr_dummy = params.rdsr_dummy;
 	nor->rdsr_addr_nbytes = params.rdsr_addr_nbytes;
 	nor->name = info->name;
+#ifdef CONFIG_ENABLE_SPINOR_DTR
+	/* XM25QH128 C/D: the table entry is named "XM25QH128C" because C/D share
+	 * JEDEC 0x204018. If the SFDP fixup flagged the die as D, report it as D
+	 * so the boot log says what the user actually soldered.
+	 */
+	if (nor->flags & XM25QH128_F_DTR)
+		nor->name = "XM25QH128D";
+#endif
 	nor->size = mtd->size;
 	nor->erase_size = mtd->erasesize;
 	nor->sector_size = mtd->erasesize;

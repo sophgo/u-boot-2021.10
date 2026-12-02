@@ -362,7 +362,7 @@ static int do_startvl(struct cmd_tbl *cmdtp, int flag, int argc, char * const ar
 	cfg->mem.start_y = 0;
 	cfg->mem.addr0 = addr_out;
 	cfg->mem.addr1 = ALIGN(cfg->mem.addr0 + cfg->mem.pitch_y * ALIGN(((rect.h + 1) & ~(BIT(0))), 16), 0x1000);
-	cfg->mem.addr2 = ALIGN(cfg->mem.addr1 + cfg->mem.pitch_c * ALIGN(((rect.h + 1) >> 1), 16), 0x1000);
+	cfg->mem.addr2 = ALIGN(cfg->mem.addr1 + cfg->mem.pitch_c * ((rect.h + 1) >> 1), 0x1000);
 
 	sclr_disp_set_cfg(cfg);
 
