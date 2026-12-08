@@ -11,7 +11,11 @@
 #include <asm/io.h>
 #include <linux/io.h>
 #include <linux/bitops.h>
+#if defined(CONFIG_TARGET_CVITEK_CV84X6)
+#include "../../board/cvitek/cv84x6/cv84x6_reg.h"
+#else
 #include "../../board/cvitek/cv186x/cv186x_reg.h"
+#endif
 
 #define DW_WDT_CR	0x00
 #define DW_WDT_TORR	0x04
@@ -149,7 +153,7 @@ static int designware_wdt_start(struct udevice *dev, u64 timeout, ulong flags)
 	struct designware_wdt_priv *priv = dev_get_priv(dev);
 
 	if (designware_wdt_is_enabled(priv->base))
-		return 0;
+		return designware_wdt_reset(dev);
 
 	/* set timer in miliseconds */
 	designware_wdt_settimeout(priv->base, priv->clk_khz, timeout);

@@ -64,7 +64,8 @@ int initr_watchdog(void)
 			printf("WDT:   Failed to start\n");
 			return 0;
 		}
-	} else	{
+	} else {
+		wdt_reset(gd->watchdog_dev);
 		gd->flags |= GD_FLG_WDT_READY;
 	}
 
